@@ -4,8 +4,8 @@
 //| Adaptive outcome journal; no fixed take-profit                   |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.00"
-#property description "Gold M5 smart-money scalper with adaptive trade journal and profit-lock trailing."
+#property version   "2.00"
+#property description "Gold M5 smart-money scalper V2: structure confirmation, safer sizing, position-level learning and live status panel."
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -58,6 +58,11 @@ input int    InpLearningWindow     = 20;
 input int    InpLearningMinSamples = 5;
 input int    InpLearningScoreAdjust = 2;
 
+input group "STRUCTURE AND DASHBOARD"
+input bool   InpUseBreakOfStructure = true;
+input int    InpBOSLookback         = 8;
+input bool   InpShowDashboard       = true;
+
 int hFast=INVALID_HANDLE, hMid=INVALID_HANDLE, hSlow=INVALID_HANDLE;
 int hADX=INVALID_HANDLE, hRSI=INVALID_HANDLE, hATR=INVALID_HANDLE, hMACD=INVALID_HANDLE;
 datetime lastBarTime=0;
@@ -66,6 +71,10 @@ string gvPrefix;
 int wins=0, losses=0;
 double recentResults[100];
 int recentCount=0;
+string dashboardStatus="Initializing";
+string lastSetupReason="Waiting for a closed M5 candle";
+int lastSetupScore=0;
+int lastSetupDirection=0;
 
 struct SignalData
 {
@@ -147,10 +156,24 @@ int DirectionalCandleCount(MqlRates &r[],int dir)
    int n=0;
    for(int i=1;i<=InpTrendCandlesMax;i++)
    {
-      if(dir>0 && r[i].close>r[i].open) n++;
-      if(dir<0 && r[i].close<r[i].open) n++;
+      bool aligned=(dir>0 ? r[i].close>r[i].open : r[i].close<r[i].open);
+      if(!aligned) break;
+      n++;
    }
    return n;
+}
+
+bool BullishBOS(MqlRates &r[])
+{
+   double priorHigh=r[2].high;
+   for(int i=3;i<=InpBOSLookback+1;i++) priorHigh=MathMax(priorHigh,r[i].high);
+   return r[1].close>priorHigh;
+}
+bool BearishBOS(MqlRates &r[])
+{
+   double priorLow=r[2].low;
+   for(int i=3;i<=InpBOSLookback+1;i++) priorLow=MathMin(priorLow,r[i].low);
+   return r[1].close<priorLow;
 }
 
 bool BullishSweep(MqlRates &r[])
@@ -218,6 +241,9 @@ SignalData BuildSignal()
    if(sweep) { score+=2; why+="liquidity sweep "; }
    if(InpRequireLiquiditySweep && !sweep) return s;
 
+   bool bos=(dir>0 ? BullishBOS(r) : BearishBOS(r));
+   if(InpUseBreakOfStructure && bos) { score+=2; why+="break of structure "; }
+
    double distance=MathAbs(r[1].close-fast);
    bool pullback=(distance<=atr*InpPullbackATR);
    if(pullback) { score++; why+="EMA pullback "; }
@@ -227,6 +253,7 @@ SignalData BuildSignal()
    if(dir<0 && r[1].close>=r[1].open) return s;
 
    s.direction=dir; s.score=score; s.reason=why;
+   lastSetupDirection=dir; lastSetupScore=score; lastSetupReason=why;
    return s;
 }
 
@@ -279,13 +306,13 @@ void OpenSignal(const SignalData &s)
    double point=SymbolInfoDouble(tradeSymbol,SYMBOL_POINT);
    if(point<=0.0 || (tick.ask-tick.bid)/point>InpMaxSpreadPoints) return;
 
-   double slDist=s.atr*InpInitialSL_ATR;
-   double lot=CalculateLot(slDist);
-   if(lot<=0.0) return;
    int digits=(int)SymbolInfoInteger(tradeSymbol,SYMBOL_DIGITS);
    long stopsLevel=SymbolInfoInteger(tradeSymbol,SYMBOL_TRADE_STOPS_LEVEL);
    double minStop=(double)stopsLevel*point;
-   slDist=MathMax(slDist,minStop+2.0*point);
+   double slDist=MathMax(s.atr*InpInitialSL_ATR,minStop+2.0*point);
+   // Size the position using the final broker-compliant stop distance.
+   double lot=CalculateLot(slDist);
+   if(lot<=0.0) return;
    double sl=(s.direction>0 ? tick.ask-slDist : tick.bid+slDist);
    sl=NormalizeDouble(sl,digits);
 
@@ -295,8 +322,16 @@ void OpenSignal(const SignalData &s)
    bool ok=false;
    if(s.direction>0) ok=trade.Buy(lot,tradeSymbol,0.0,sl,0.0,"AI-SMART-MONEY BUY");
    else              ok=trade.Sell(lot,tradeSymbol,0.0,sl,0.0,"AI-SMART-MONEY SELL");
-   if(!ok) Print("Entry failed. Retcode=",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
-   else Print("Entry opened. Direction=",s.direction," Score=",s.score," Setup=",s.reason);
+   if(!ok)
+   {
+      dashboardStatus="ENTRY REJECTED: "+trade.ResultRetcodeDescription();
+      Print("Entry failed. Retcode=",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
+   }
+   else
+   {
+      dashboardStatus=(s.direction>0 ? "BUY OPENED" : "SELL OPENED");
+      Print("Entry opened. Direction=",s.direction," Score=",s.score," Setup=",s.reason);
+   }
 }
 
 void ManageSmartTrail()
@@ -334,7 +369,10 @@ void ManageSmartTrail()
          candidate=MathMin(candidate,tick.bid-minStop);
          candidate=NormalizeDouble(candidate,digits);
          if(oldSL==0.0 || candidate>oldSL+InpTrailStepPoints*point)
-            trade.PositionModify(ticket,candidate,oldTP);
+         {
+            if(!trade.PositionModify(ticket,candidate,oldTP))
+               Print("BUY trail modify failed. Retcode=",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
+         }
       }
       else
       {
@@ -342,7 +380,10 @@ void ManageSmartTrail()
          candidate=MathMax(candidate,tick.ask+minStop);
          candidate=NormalizeDouble(candidate,digits);
          if(oldSL==0.0 || candidate<oldSL-InpTrailStepPoints*point)
-            trade.PositionModify(ticket,candidate,oldTP);
+         {
+            if(!trade.PositionModify(ticket,candidate,oldTP))
+               Print("SELL trail modify failed. Retcode=",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
+         }
       }
    }
 }
@@ -382,6 +423,22 @@ void RecordOutcome(double net)
          " Next minimum score=",AdaptiveMinimumScore());
 }
 
+void UpdateDashboard()
+{
+   if(!InpShowDashboard) { Comment(""); return; }
+   int total=wins+losses;
+   double winRate=(total>0 ? 100.0*(double)wins/(double)total : 0.0);
+   string direction=(lastSetupDirection>0 ? "BUY" : (lastSetupDirection<0 ? "SELL" : "WAIT"));
+   string pos=(HasOurPosition() ? "POSITION ACTIVE" : "NO OPEN POSITION");
+   Comment("AI SMART MONEY GOLD SCALPER  V2.00\n",
+           "Symbol: ",tradeSymbol," | TF: ",EnumToString(InpTF),"\n",
+           "Market read: ",direction," | Score: ",lastSetupScore," / ",AdaptiveMinimumScore(),"\n",
+           "Setup: ",lastSetupReason,"\n",
+           "Status: ",dashboardStatus," | ",pos,"\n",
+           "Learning journal: W ",wins," / L ",losses," | Win rate ",DoubleToString(winRate,1),"%\n",
+           "Trail: ATR ",DoubleToString(InpTrailStartATR,2)," start / ",DoubleToString(InpTrailDistanceATR,2)," distance | No fixed TP");
+}
+
 int OnInit()
 {
    tradeSymbol=(InpTradeSymbol==""?_Symbol:InpTradeSymbol);
@@ -402,12 +459,15 @@ int OnInit()
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviationPoints);
    trade.SetTypeFillingBySymbol(tradeSymbol);
-   Print("AI SMART MONEY GOLD SCALPER M5 initialized on ",tradeSymbol);
+   dashboardStatus="SCANNING";
+   Print("AI SMART MONEY GOLD SCALPER V2 initialized on ",tradeSymbol);
+   UpdateDashboard();
    return INIT_SUCCEEDED;
 }
 
 void OnDeinit(const int reason)
 {
+   Comment("");
    if(hFast!=INVALID_HANDLE) IndicatorRelease(hFast);
    if(hMid!=INVALID_HANDLE) IndicatorRelease(hMid);
    if(hSlow!=INVALID_HANDLE) IndicatorRelease(hSlow);
@@ -420,15 +480,21 @@ void OnDeinit(const int reason)
 void OnTick()
 {
    ManageSmartTrail();
+   UpdateDashboard();
    MqlRates r[];
-   if(!GetRates(r,2)) return;
+   if(!GetRates(r,2)) { dashboardStatus="WAITING FOR PRICE DATA"; return; }
    if(r[0].time==lastBarTime) return;
    lastBarTime=r[0].time;
    SignalData signal=BuildSignal();
    if(signal.direction!=0)
+   {
+      dashboardStatus="VALIDATING "+(signal.direction>0 ? "BUY" : "SELL")+" SETUP";
       Print("Setup scan: direction=",signal.direction," score=",signal.score,
             "/",AdaptiveMinimumScore()," details=",signal.reason);
+   }
+   else dashboardStatus="WAITING: NO COMPLETE ALIGNMENT";
    OpenSignal(signal);
+   UpdateDashboard();
 }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans,
@@ -440,10 +506,30 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=tradeSymbol) return;
    if((ulong)HistoryDealGetInteger(trans.deal,DEAL_MAGIC)!=InpMagic) return;
    long entry=HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
-   if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY) return;
-   double net=HistoryDealGetDouble(trans.deal,DEAL_PROFIT)+
-              HistoryDealGetDouble(trans.deal,DEAL_SWAP)+
-              HistoryDealGetDouble(trans.deal,DEAL_COMMISSION);
+   if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY && entry!=DEAL_ENTRY_INOUT) return;
+   ulong positionId=(ulong)HistoryDealGetInteger(trans.deal,DEAL_POSITION_ID);
+   // Do not train on partial exits. Wait until the position is fully closed,
+   // then score the combined net result once for the whole position.
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+      if((ulong)PositionGetInteger(POSITION_IDENTIFIER)==positionId) return;
+   }
+   string processedKey=gvPrefix+"P"+IntegerToString((long)positionId);
+   if(GlobalVariableCheck(processedKey)) return;
+   if(!HistorySelectByPosition(positionId)) return;
+   double net=0.0;
+   for(int d=0;d<HistoryDealsTotal();d++)
+   {
+      ulong deal=HistoryDealGetTicket(d);
+      if(deal==0) continue;
+      net+=HistoryDealGetDouble(deal,DEAL_PROFIT)+
+           HistoryDealGetDouble(deal,DEAL_SWAP)+
+           HistoryDealGetDouble(deal,DEAL_COMMISSION);
+   }
+   GlobalVariableSet(processedKey,1.0);
    RecordOutcome(net);
+   dashboardStatus=(net>=0.0 ? "LAST POSITION PROFIT" : "LAST POSITION LOSS");
 }
 //+------------------------------------------------------------------+
