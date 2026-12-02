@@ -204,8 +204,10 @@ int AdaptiveMinimumScore()
 SignalData BuildSignal()
 {
    SignalData s; s.direction=0; s.score=0; s.reason="No alignment"; s.atr=0.0;
+   lastSetupDirection=0; lastSetupScore=0; lastSetupReason="No complete alignment";
    MqlRates r[];
-   if(!GetRates(r,InpSwingLookback+5)) return s;
+   int lookback=(InpSwingLookback>InpBOSLookback ? InpSwingLookback : InpBOSLookback);
+   if(!GetRates(r,lookback+5)) return s;
 
    double fast=BufferValue(hFast,0,1), mid=BufferValue(hMid,0,1), slow=BufferValue(hSlow,0,1);
    double adx=BufferValue(hADX,0,1), plusDI=BufferValue(hADX,1,1), minusDI=BufferValue(hADX,2,1);
